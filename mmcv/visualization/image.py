@@ -1,7 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from typing import List, Optional, Union
 
-import cv2
+# VIAME: `image_io.display.show` is the window -- Tk and Pillow, in a
+# subprocess, so a pipeline worker thread is not the one owning it -- and the
+# drawing is `image_kernels`.
+#
+# `draw_text` has VIAME's own 5 by 7 bitmap face rather than an outline font,
+# so a label here is legible text of about the right size in the right place
+# and not the same glyphs as before. The one caller is labelling a picture for
+# a person to look at.
+from viame import image_kernels
+from viame.image_io.display import show
 import numpy as np
 
 from mmcv.image import imread, imwrite
@@ -21,17 +30,11 @@ def imshow(img: Union[str, np.ndarray],
         win_name (str): The window name.
         wait_time (int): Value of waitKey param.
     """
-    cv2.imshow(win_name, imread(img))
-    if wait_time == 0:  # prevent from hanging if windows was closed
-        while True:
-            ret = cv2.waitKey(1)
-
-            closed = cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1
-            # if user closed window or if some key pressed
-            if closed or ret != -1:
-                break
-    else:
-        ret = cv2.waitKey(wait_time)
+    # `show` returns when a key is pressed, the window is closed, or the delay
+    # runs out, so the poll loop this had is the window's own business now. It
+    # takes **RGB**; `imread` here gives BGR.
+    frame = imread(img)
+    show(frame if frame.ndim == 2 else frame[..., ::-1], win_name, wait_time)
 
 
 def imshow_bboxes(img: Union[str, np.ndarray],
@@ -78,8 +81,12 @@ def imshow_bboxes(img: Union[str, np.ndarray],
         for j in range(_top_k):
             left_top = (_bboxes[j, 0], _bboxes[j, 1])
             right_bottom = (_bboxes[j, 2], _bboxes[j, 3])
-            cv2.rectangle(
-                img, left_top, right_bottom, colors[i], thickness=thickness)
+            # `draw_rect`'s bounds are **exclusive** where the second corner
+            # used to be inclusive, hence the plus one on each.
+            image_kernels.draw_rect(img, int(left_top[0]), int(left_top[1]),
+                                    int(right_bottom[0]) + 1,
+                                    int(right_bottom[1]) + 1,
+                                    list(colors[i]), thickness)
 
     if show:
         imshow(img, win_name, wait_time)
@@ -145,14 +152,17 @@ def imshow_det_bboxes(img: Union[str, np.ndarray],
         bbox_int = bbox.astype(np.int32)
         left_top = (bbox_int[0], bbox_int[1])
         right_bottom = (bbox_int[2], bbox_int[3])
-        cv2.rectangle(
-            img, left_top, right_bottom, bbox_color, thickness=thickness)
+        image_kernels.draw_rect(img, int(left_top[0]), int(left_top[1]),
+                                int(right_bottom[0]) + 1,
+                                int(right_bottom[1]) + 1, list(bbox_color),
+                                thickness)
         label_text = class_names[
             label] if class_names is not None else f'cls {label}'
         if len(bbox) > 4:
             label_text += f'|{bbox[-1]:.02f}'
-        cv2.putText(img, label_text, (bbox_int[0], bbox_int[1] - 2),
-                    cv2.FONT_HERSHEY_COMPLEX, font_scale, text_color)
+        image_kernels.draw_text(img, label_text, int(bbox_int[0]),
+                                int(bbox_int[1]) - 2, list(text_color),
+                                max(int(round(font_scale * 2)), 1))
 
     if show:
         imshow(img, win_name, wait_time)

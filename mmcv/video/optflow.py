@@ -2,7 +2,9 @@
 import warnings
 from typing import Tuple, Union
 
-import cv2
+# VIAME: `decode_unchanged` keeps the stored bit depth and channel count,
+# and decodes to RGB.
+from viame.utilities.imageops import decode_unchanged
 import numpy as np
 
 from mmcv.arraymisc import dequantize, quantize
@@ -263,9 +265,9 @@ def sparse_flow_from_bytes(content: bytes) -> Tuple[np.ndarray, np.ndarray]:
         and flow valid mask with the shape (H, W).
     """  # nopa
 
-    content = np.frombuffer(content, np.uint8)
-    flow = cv2.imdecode(content, cv2.IMREAD_ANYDEPTH | cv2.IMREAD_COLOR)
-    flow = flow[:, :, ::-1].astype(np.float32)
+    # VIAME: the decode keeps the stored bit depth and comes back RGB, so the
+    # channel reverse this had, which was undoing a BGR decode, goes with it.
+    flow = decode_unchanged(content).astype(np.float32)
     # flow shape (H, W, 2) valid shape (H, W)
     flow, valid = flow[:, :, :2], flow[:, :, 2]
     flow = (flow - 2**15) / 64.0

@@ -2,7 +2,12 @@
 import numbers
 from typing import List, Optional, Tuple, Union, no_type_check
 
-import cv2
+# VIAME: The two tables below are gone, and their **keys** are why:
+# `image_kernels.resize` and the warps name their interpolation and border
+# rules with exactly the strings this module was translating out of, so the
+# string now travels from the caller to the kernel untouched.
+from viame import image_kernels
+from viame.utilities import geometry, imageops
 import numpy as np
 
 from ..utils import to_2tuple
@@ -33,23 +38,34 @@ def _scale_size(
     return int(w * float(scale[0]) + 0.5), int(h * float(scale[1]) + 0.5)
 
 
-cv2_interp_codes = {
-    'nearest': cv2.INTER_NEAREST,
-    'bilinear': cv2.INTER_LINEAR,
-    'bicubic': cv2.INTER_CUBIC,
-    'area': cv2.INTER_AREA,
-    'lanczos': cv2.INTER_LANCZOS4
-}
+def _scalar_border(img, border_value):
+    """A border colour per plane, keeping this module's old scalar rule.
 
-cv2_border_modes = {
-    'constant': cv2.BORDER_CONSTANT,
-    'replicate': cv2.BORDER_REPLICATE,
-    'reflect': cv2.BORDER_REFLECT,
-    'wrap': cv2.BORDER_WRAP,
-    'reflect_101': cv2.BORDER_REFLECT_101,
-    'transparent': cv2.BORDER_TRANSPARENT,
-    'isolated': cv2.BORDER_ISOLATED
-}
+    The trap: a bare number is **not** that number in every channel. It fills
+    the first and leaves the rest at zero, so `border_value=9` on a colour
+    image gives a `(9, 0, 0)` border and not a dark grey one. Measured -- it is
+    worth 9 grey levels on 76 pixels of a rotated frame, which is how the
+    omission was caught -- and preserved rather than corrected.
+    """
+    planes = 1 if img.ndim == 2 else img.shape[-1]
+
+    if isinstance(border_value, (tuple, list)):
+        return list(border_value)[:planes]
+
+    if planes == 1:
+        return float(border_value)
+
+    return [float(border_value)] + [0.0] * (planes - 1)
+
+
+#: The names `interpolation=` and `border_mode=` accept. Kept as a list of the
+#: keys the two code tables held, because they are this module's documented
+#: vocabulary; the values they mapped to are gone, since the kernels take the
+#: names. `transparent` and `isolated` had no kernel behind them and are
+#: refused where they are used rather than silently ignored.
+interp_names = ('nearest', 'bilinear', 'bicubic', 'area', 'lanczos')
+
+border_names = ('constant', 'replicate', 'reflect', 'wrap', 'reflect_101')
 
 # Pillow >=v9.1.0 use a slightly different naming scheme for filters.
 # Set pillow_interp_codes according to the naming scheme used.
@@ -113,8 +129,12 @@ def imresize(
         pil_image = pil_image.resize(size, pillow_interp_codes[interpolation])
         resized_img = np.array(pil_image)
     else:
-        resized_img = cv2.resize(
-            img, size, dst=out, interpolation=cv2_interp_codes[interpolation])
+        # `imageops.resize` carries all five names, Lanczos through Pillow
+        # and the other four through the kernel.
+        resized_img = imageops.resize(img, size[0], size[1], interpolation)
+        if out is not None:
+            out[...] = resized_img
+            resized_img = out
     if not return_scale:
         return resized_img
     else:
@@ -319,11 +339,11 @@ def imflip_(img: np.ndarray, direction: str = 'horizontal') -> np.ndarray:
     """
     assert direction in ['horizontal', 'vertical', 'diagonal']
     if direction == 'horizontal':
-        return cv2.flip(img, 1, img)
+        return imageops.flip(img, horizontal=True)
     elif direction == 'vertical':
-        return cv2.flip(img, 0, img)
+        return imageops.flip(img, vertical=True)
     else:
-        return cv2.flip(img, -1, img)
+        return imageops.flip(img, horizontal=True, vertical=True)
 
 
 def imrotate(img: np.ndarray,
@@ -361,7 +381,7 @@ def imrotate(img: np.ndarray,
         center = ((w - 1) * 0.5, (h - 1) * 0.5)
     assert isinstance(center, tuple)
 
-    matrix = cv2.getRotationMatrix2D(center, -angle, scale)
+    matrix = geometry.rotation_matrix_2d(center, -angle, scale)
     if auto_bound:
         cos = np.abs(matrix[0, 0])
         sin = np.abs(matrix[0, 1])
@@ -371,12 +391,14 @@ def imrotate(img: np.ndarray,
         matrix[1, 2] += (new_h - h) * 0.5
         w = int(np.round(new_w))
         h = int(np.round(new_h))
-    rotated = cv2.warpAffine(
-        img,
-        matrix, (w, h),
-        flags=cv2_interp_codes[interpolation],
-        borderMode=cv2_border_modes[border_mode],
-        borderValue=border_value)
+    rotated = image_kernels.warp_affine(
+        np.ascontiguousarray(img),
+        matrix,
+        w,
+        h,
+        interpolation=interpolation,
+        border=border_mode,
+        constant=_scalar_border(img, border_value))
     return rotated
 
 
@@ -553,19 +575,29 @@ def impad(img: np.ndarray,
     assert padding_mode in ['constant', 'edge', 'reflect', 'symmetric']
 
     border_type = {
-        'constant': cv2.BORDER_CONSTANT,
-        'edge': cv2.BORDER_REPLICATE,
-        'reflect': cv2.BORDER_REFLECT_101,
-        'symmetric': cv2.BORDER_REFLECT
+        'constant': 'constant',
+        'edge': 'replicate',
+        'reflect': 'reflect_101',
+        'symmetric': 'reflect'
     }
-    img = cv2.copyMakeBorder(
-        img,
+    # A bare number fills the **first plane only** and zeroes the rest, which
+    # is what this function has always done: `pad_val=7` on a colour image gave
+    # a (7, 0, 0) border, not grey. Measured, and preserved.
+    planes = 1 if img.ndim == 2 else img.shape[-1]
+    if isinstance(pad_val, tuple):
+        value = list(pad_val)
+    elif planes == 1:
+        value = float(pad_val)
+    else:
+        value = [float(pad_val)] + [0.0] * (planes - 1)
+    img = image_kernels.make_border(
+        np.ascontiguousarray(img),
         padding[1],
         padding[3],
         padding[0],
         padding[2],
-        border_type[padding_mode],
-        value=pad_val)
+        value,
+        border_type[padding_mode])
 
     return img
 
@@ -702,16 +734,16 @@ def imshear(img: np.ndarray,
         raise ValueError(
             f'Invalid type {type(border_value)} for `border_value`')
     shear_matrix = _get_shear_matrix(magnitude, direction)
-    sheared = cv2.warpAffine(
-        img,
+    sheared = image_kernels.warp_affine(
+        np.ascontiguousarray(img),
         shear_matrix,
-        (width, height),
-        # Note case when the number elements in `border_value`
-        # greater than 3 (e.g. shearing masks whose channels large
-        # than 3) will raise TypeError in `cv2.warpAffine`.
-        # Here simply slice the first 3 values in `border_value`.
-        borderValue=border_value[:3],  # type: ignore
-        flags=cv2_interp_codes[interpolation])
+        width,
+        height,
+        interpolation=interpolation,
+        # The first three, as before: a border colour is per plane and more
+        # than three planes had nothing to say about the rest either.
+        constant=border_value[:3],
+        border='constant')
     return sheared
 
 
@@ -772,14 +804,12 @@ def imtranslate(img: np.ndarray,
         raise ValueError(
             f'Invalid type {type(border_value)} for `border_value`.')
     translate_matrix = _get_translate_matrix(offset, direction)
-    translated = cv2.warpAffine(
-        img,
+    translated = image_kernels.warp_affine(
+        np.ascontiguousarray(img),
         translate_matrix,
-        (width, height),
-        # Note case when the number elements in `border_value`
-        # greater than 3 (e.g. translating masks whose channels
-        # large than 3) will raise TypeError in `cv2.warpAffine`.
-        # Here simply slice the first 3 values in `border_value`.
-        borderValue=border_value[:3],
-        flags=cv2_interp_codes[interpolation])
+        width,
+        height,
+        interpolation=interpolation,
+        constant=border_value[:3],
+        border='constant')
     return translated

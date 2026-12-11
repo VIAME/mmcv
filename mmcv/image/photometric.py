@@ -2,7 +2,14 @@
 import warnings
 from typing import Optional
 
-import cv2
+# VIAME: The kernels are the algorithms -- `add_weighted`, `filter_2d`,
+# `clahe` -- and the rest is numpy: subtracting or scaling by a per-channel
+# value is an array operation, and splitting or merging planes is an axis.
+# Which float type each is done in was measured rather than assumed: add and
+# subtract narrow the operand to the image's own type and multiply widens to
+# float64, and the pair of choices is what keeps the last bit.
+from viame import image_kernels
+from viame.utilities.imageops import apply_lut, convert_colour
 import numpy as np
 from PIL import Image, ImageEnhance
 
@@ -44,9 +51,11 @@ def imnormalize_(img, mean, std, to_rgb=True):
     mean = np.float64(mean.reshape(1, -1))
     stdinv = 1 / np.float64(std.reshape(1, -1))
     if to_rgb:
-        cv2.cvtColor(img, cv2.COLOR_BGR2RGB, img)  # inplace
-    cv2.subtract(img, mean, img)  # inplace
-    cv2.multiply(img, stdinv, img)  # inplace
+        img[...] = convert_colour(img, 'bgr', 'rgb')
+    # float32 for the subtraction and float64 for the multiply. The other way
+    # round differs in the last bit; this pair was the one measured.
+    np.subtract(img, mean.astype(img.dtype), out=img)
+    img[...] = (img.astype(np.float64) * stdinv).astype(img.dtype)
     return img
 
 
@@ -54,10 +63,10 @@ def imdenormalize(img, mean, std, to_bgr=True):
     assert img.dtype != np.uint8
     mean = mean.reshape(1, -1).astype(np.float64)
     std = std.reshape(1, -1).astype(np.float64)
-    img = cv2.multiply(img, std)  # make a copy
-    cv2.add(img, mean, img)  # inplace
+    img = (img.astype(np.float64) * std).astype(img.dtype)  # makes a copy
+    np.add(img, mean.astype(img.dtype), out=img)
     if to_bgr:
-        cv2.cvtColor(img, cv2.COLOR_RGB2BGR, img)  # inplace
+        img[...] = convert_colour(img, 'rgb', 'bgr')
     return img
 
 
@@ -142,7 +151,9 @@ def adjust_color(img, alpha=1, beta=None, gamma=0, backend=None):
         gray_img = np.tile(gray_img[..., None], [1, 1, 3])
         if beta is None:
             beta = 1 - alpha
-        colored_img = cv2.addWeighted(img, alpha, gray_img, beta, gamma)
+        colored_img = image_kernels.add_weighted(
+            np.ascontiguousarray(img), alpha, np.ascontiguousarray(gray_img),
+            beta, gamma)
         if not colored_img.dtype == np.uint8:
             # Note when the dtype of `img` is not the default `np.uint8`
             # (e.g. np.float32), the value in `colored_img` got from cv2
@@ -240,7 +251,7 @@ def adjust_brightness(img, factor=1., backend=None):
         # Note manually convert the dtype to np.float32, to
         # achieve as close results as PIL.ImageEnhance.Brightness.
         # Set beta=1-factor, and gamma=0
-        brightened_img = cv2.addWeighted(
+        brightened_img = image_kernels.add_weighted(
             img.astype(np.float32), factor, degenerated.astype(np.float32),
             1 - factor, 0)
         brightened_img = np.clip(brightened_img, 0, 255)
@@ -288,7 +299,7 @@ def adjust_contrast(img, factor=1., backend=None):
         mean = round(np.sum(gray_img) / np.sum(hist))
         degenerated = (np.ones_like(img[..., 0]) * mean).astype(img.dtype)
         degenerated = gray2bgr(degenerated)
-        contrasted_img = cv2.addWeighted(
+        contrasted_img = image_kernels.add_weighted(
             img.astype(np.float32), factor, degenerated.astype(np.float32),
             1 - factor, 0)
         contrasted_img = np.clip(contrasted_img, 0, 255)
@@ -387,8 +398,8 @@ def adjust_sharpness(img, factor=1., kernel=None):
     assert kernel.ndim == 2, \
         f'kernel must have a dimension of 2, but got {kernel.ndim} instead.'
 
-    degenerated = cv2.filter2D(img, -1, kernel)
-    sharpened_img = cv2.addWeighted(
+    degenerated = image_kernels.filter_2d(np.ascontiguousarray(img), kernel)
+    sharpened_img = image_kernels.add_weighted(
         img.astype(np.float32), factor, degenerated.astype(np.float32),
         1 - factor, 0)
     sharpened_img = np.clip(sharpened_img, 0, 255)
@@ -427,7 +438,7 @@ def adjust_lighting(img, eigval, eigvec, alphastd=0.1, to_rgb=True):
 
     img = img.copy().astype(np.float32)
     if to_rgb:
-        cv2.cvtColor(img, cv2.COLOR_BGR2RGB, img)  # inplace
+        img[...] = convert_colour(img, 'bgr', 'rgb')
 
     alpha = np.random.normal(0, alphastd, n_eigval)
     alter = eigvec \
@@ -459,7 +470,7 @@ def lut_transform(img, lut_table):
     assert isinstance(lut_table, np.ndarray)
     assert lut_table.shape == (256, )
 
-    return cv2.LUT(np.array(img, dtype=np.uint8), lut_table)
+    return apply_lut(np.array(img, dtype=np.uint8), lut_table)
 
 
 def clahe(img, clip_limit=40.0, tile_grid_size=(8, 8)):
@@ -484,8 +495,9 @@ def clahe(img, clip_limit=40.0, tile_grid_size=(8, 8)):
     assert is_tuple_of(tile_grid_size, int)
     assert len(tile_grid_size) == 2
 
-    clahe = cv2.createCLAHE(clip_limit, tile_grid_size)
-    return clahe.apply(np.array(img, dtype=np.uint8))
+    return image_kernels.clahe(
+        np.ascontiguousarray(img, dtype=np.uint8), clip_limit,
+        tile_grid_size[0], tile_grid_size[1])
 
 
 def adjust_hue(img: np.ndarray,
@@ -551,11 +563,12 @@ def adjust_hue(img: np.ndarray,
     else:
         dtype = img.dtype
         img = img.astype(np.uint8)
-        hsv_img = cv2.cvtColor(img, cv2.COLOR_BGR2HSV_FULL)
-        h, s, v = cv2.split(hsv_img)
+        hsv_img = convert_colour(img, 'bgr', 'hsv_full')
+        h, s, v = (np.ascontiguousarray(hsv_img[..., plane])
+                   for plane in range(3))
         h = h.astype(np.uint8)
         # uint8 addition take cares of rotation across boundaries
         with np.errstate(over='ignore'):
             h += np.uint8(hue_factor * 255)
-        hsv_img = cv2.merge([h, s, v])
-        return cv2.cvtColor(hsv_img, cv2.COLOR_HSV2BGR_FULL).astype(dtype)
+        hsv_img = np.ascontiguousarray(np.stack([h, s, v], axis=-1))
+        return convert_colour(hsv_img, 'hsv_full', 'bgr').astype(dtype)

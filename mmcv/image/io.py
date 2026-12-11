@@ -5,13 +5,20 @@ import warnings
 from pathlib import Path
 from typing import Optional, Union
 
-import cv2
 import numpy as np
-from cv2 import (IMREAD_COLOR, IMREAD_GRAYSCALE, IMREAD_IGNORE_ORIENTATION,
-                 IMREAD_UNCHANGED)
+# VIAME: These four are mmcv's own public flag values -- they appear in
+# configs and in `imread(flag=...)` calls -- so the integers stay, which is
+# what a config that recorded `flag: 1` means. The decoding itself is
+# `viame.utilities.imageops`, which works in RGB, so the channel reversal is
+# folded into the branch below rather than being a second pass.
+IMREAD_UNCHANGED = -1
+IMREAD_GRAYSCALE = 0
+IMREAD_COLOR = 1
+IMREAD_IGNORE_ORIENTATION = 128
 
 from mmcv.fileio import FileClient
 from mmcv.utils import is_filepath, is_str
+from viame.utilities import imageops
 
 try:
     from turbojpeg import TJCS_RGB, TJPF_BGR, TJPF_GRAY, TurboJPEG
@@ -261,11 +268,22 @@ def imfrombytes(content: bytes,
             img = tifffile.imread(buff)
         return img
     else:
-        img_np = np.frombuffer(content, np.uint8)
         flag = imread_flags[flag] if is_str(flag) else flag
-        img = cv2.imdecode(img_np, flag)
-        if flag == IMREAD_COLOR and channel_order == 'rgb':
-            cv2.cvtColor(img, cv2.COLOR_BGR2RGB, img)
+        grayscale = (flag & (IMREAD_COLOR | 4)) == 0 and flag >= 0
+        if flag < 0 or (flag & 2):
+            img = imageops.decode_unchanged(content)
+            if grayscale and img.ndim == 3:
+                img = imageops.to_gray(img[..., :3])
+        else:
+            img = imageops.decode_image(content)
+            if grayscale and img.ndim == 3:
+                img = imageops.to_gray(img[..., :3])
+        # `decode_image` gives RGB. This function's contract is BGR unless the
+        # caller asked otherwise, so the reverse happens here rather than as a
+        # second in-place conversion after the fact.
+        if img.ndim == 3 and not (flag == IMREAD_COLOR
+                                  and channel_order == 'rgb'):
+            img = imageops.swap_channels(img)
         return img
 
 
@@ -316,6 +334,17 @@ def imwrite(img: np.ndarray,
     # Encode image according to image suffix.
     # For example, if image path is '/path/your/img.jpg', the encode
     # format is '.jpg'.
-    flag, img_buff = cv2.imencode(img_ext, img, params)
-    file_client.put(img_buff.tobytes(), file_path)
-    return flag
+    # `encode_image` takes RGB, and this function's argument is BGR.
+    quality = None
+    if params:
+        values = list(params)
+        for index in range(0, len(values) - 1, 2):
+            if int(values[index]) == 1:   # the JPEG quality key
+                quality = int(values[index + 1])
+    rgb = img if img.ndim == 2 else imageops.swap_channels(img)
+    try:
+        encoded = imageops.encode_image(rgb, img_ext, quality=quality)
+    except Exception:
+        return False
+    file_client.put(encoded, file_path)
+    return True

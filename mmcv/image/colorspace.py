@@ -1,8 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from typing import Callable, Union
 
-import cv2
 import numpy as np
+
+# VIAME: `convert_colour` takes the two space **names** rather than an
+# integer code, which is how this file was already asking the question.
+from viame.utilities.imageops import convert_colour
 
 
 def imconvert(img: np.ndarray, src: str, dst: str) -> np.ndarray:
@@ -16,8 +19,7 @@ def imconvert(img: np.ndarray, src: str, dst: str) -> np.ndarray:
     Returns:
         ndarray: The converted image.
     """
-    code = getattr(cv2, f'COLOR_{src.upper()}2{dst.upper()}')
-    out_img = cv2.cvtColor(img, code)
+    out_img = convert_colour(img, src, dst)
     return out_img
 
 
@@ -32,7 +34,7 @@ def bgr2gray(img: np.ndarray, keepdim: bool = False) -> np.ndarray:
     Returns:
         ndarray: The converted grayscale image.
     """
-    out_img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    out_img = convert_colour(img, 'bgr', 'gray')
     if keepdim:
         out_img = out_img[..., None]
     return out_img
@@ -49,7 +51,7 @@ def rgb2gray(img: np.ndarray, keepdim: bool = False) -> np.ndarray:
     Returns:
         ndarray: The converted grayscale image.
     """
-    out_img = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    out_img = convert_colour(img, 'rgb', 'gray')
     if keepdim:
         out_img = out_img[..., None]
     return out_img
@@ -65,7 +67,7 @@ def gray2bgr(img: np.ndarray) -> np.ndarray:
         ndarray: The converted BGR image.
     """
     img = img[..., None] if img.ndim == 2 else img
-    out_img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    out_img = convert_colour(img, 'gray', 'bgr')
     return out_img
 
 
@@ -79,7 +81,7 @@ def gray2rgb(img: np.ndarray) -> np.ndarray:
         ndarray: The converted RGB image.
     """
     img = img[..., None] if img.ndim == 2 else img
-    out_img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+    out_img = convert_colour(img, 'gray', 'rgb')
     return out_img
 
 
@@ -276,10 +278,9 @@ def ycbcr2bgr(img: np.ndarray) -> np.ndarray:
 
 
 def convert_color_factory(src: str, dst: str) -> Callable:
-    code = getattr(cv2, f'COLOR_{src.upper()}2{dst.upper()}')
 
     def convert_color(img: np.ndarray) -> np.ndarray:
-        out_img = cv2.cvtColor(img, code)
+        out_img = convert_colour(img, src, dst)
         return out_img
 
     convert_color.__doc__ = f"""Convert a {src.upper()} image to {dst.upper()}

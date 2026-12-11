@@ -6,7 +6,6 @@ import subprocess
 import sys
 from collections import defaultdict
 
-import cv2
 import torch
 
 import mmcv
@@ -116,7 +115,9 @@ def collect_env():
     except ModuleNotFoundError:
         pass
 
-    env_info['OpenCV'] = cv2.__version__
+    # VIAME: every image operation in this package goes through VIAME's own
+    # kernels, so the imaging-library line this banner used to carry has
+    # nothing to report and is gone rather than left saying nothing.
 
     env_info['MMCV'] = mmcv.__version__
 

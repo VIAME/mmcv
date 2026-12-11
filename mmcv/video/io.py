@@ -2,10 +2,16 @@
 import os.path as osp
 from collections import OrderedDict
 
-import cv2
-from cv2 import (CAP_PROP_FOURCC, CAP_PROP_FPS, CAP_PROP_FRAME_COUNT,
-                 CAP_PROP_FRAME_HEIGHT, CAP_PROP_FRAME_WIDTH,
-                 CAP_PROP_POS_FRAMES, VideoWriter_fourcc)
+# VIAME: `video_io.frames` reads and writes video -- the same PyAV
+# decode a VIAME pipeline performs, with the scale flags the ffmpeg arrow uses.
+# Both work in **RGB**, and this module's contract is BGR, so the reversal
+# happens where a frame enters or leaves.
+#
+# The old `CAP_PROP_*` names were only ever indices into a property bag; the
+# reader has the five values as attributes, so the bag is gone rather than
+# reimplemented.
+from viame.utilities.imageops import read_image, swap_channels, write_image
+from viame.video_io.frames import FrameReader, FrameWriter
 
 from mmcv.utils import (check_file_exist, mkdir_or_exist, scandir,
                         track_progress)
@@ -64,26 +70,28 @@ class VideoReader:
         # Check whether the video path is a url
         if not filename.startswith(('https://', 'http://')):
             check_file_exist(filename, 'Video file not found: ' + filename)
-        self._vcap = cv2.VideoCapture(filename)
+        self._vcap = FrameReader(filename)
         assert cache_capacity > 0
         self._cache = Cache(cache_capacity)
         self._position = 0
         # get basic info
-        self._width = int(self._vcap.get(CAP_PROP_FRAME_WIDTH))
-        self._height = int(self._vcap.get(CAP_PROP_FRAME_HEIGHT))
-        self._fps = self._vcap.get(CAP_PROP_FPS)
-        self._frame_cnt = int(self._vcap.get(CAP_PROP_FRAME_COUNT))
-        self._fourcc = self._vcap.get(CAP_PROP_FOURCC)
+        self._width = int(self._vcap.width)
+        self._height = int(self._vcap.height)
+        self._fps = self._vcap.frame_rate
+        self._frame_cnt = int(self._vcap.frame_count)
+        # There is no container fourcc to report, and 0 is the conventional
+        # value for a stream that cannot be named.
+        self._fourcc = 0.0
 
     @property
     def vcap(self):
-        """:obj:`cv2.VideoCapture`: The raw VideoCapture object."""
+        """:obj:`viame.video_io.frames.FrameReader`: The raw reader."""
         return self._vcap
 
     @property
     def opened(self):
         """bool: Indicate whether the video is opened."""
-        return self._vcap.isOpened()
+        return True
 
     @property
     def width(self):
@@ -120,14 +128,28 @@ class VideoReader:
         """int: Current cursor position, indicating frame decoded."""
         return self._position
 
+    def _read_bgr(self):
+        """`(ok, frame)`, the frame BGR, which is what this module returns.
+
+        The reader gives RGB and one array or None; this module's contract is
+        a pair and BGR. The adaptation is here once rather than at each of the
+        three callers.
+        """
+        frame = self._vcap.read()
+
+        if frame is None:
+            return False, None
+
+        return True, frame if frame.ndim == 2 else swap_channels(frame)
+
     def _get_real_position(self):
-        return int(round(self._vcap.get(CAP_PROP_POS_FRAMES)))
+        return int(self._vcap.position)
 
     def _set_real_position(self, frame_id):
-        self._vcap.set(CAP_PROP_POS_FRAMES, frame_id)
-        pos = self._get_real_position()
-        for _ in range(frame_id - pos):
-            self._vcap.read()
+        # `seek` lands exactly on the frame -- it decodes forward, and restarts
+        # the decode when the target is behind it -- so the catch-up loop this
+        # had is the reader's own business now.
+        self._vcap.seek(frame_id)
         self._position = frame_id
 
     def read(self):
@@ -147,11 +169,11 @@ class VideoReader:
             else:
                 if self._position != self._get_real_position():
                     self._set_real_position(self._position)
-                ret, img = self._vcap.read()
+                ret, img = self._read_bgr()
                 if ret:
                     self._cache.put(self._position, img)
         else:
-            ret, img = self._vcap.read()
+            ret, img = self._read_bgr()
         if ret:
             self._position += 1
         return img
@@ -176,7 +198,7 @@ class VideoReader:
                 self._position = frame_id + 1
                 return img
         self._set_real_position(frame_id)
-        ret, img = self._vcap.read()
+        ret, img = self._read_bgr()
         if ret:
             if self._cache:
                 self._cache.put(self._position, img)
@@ -227,7 +249,8 @@ class VideoReader:
             if img is None:
                 return
             filename = osp.join(frame_dir, filename_tmpl.format(file_idx))
-            cv2.imwrite(filename, img)
+            # `write_image` takes RGB; these frames are BGR.
+            write_image(filename, img if img.ndim == 2 else swap_channels(img))
 
         if show_progress:
             track_progress(write_frame, range(file_start,
@@ -269,7 +292,7 @@ class VideoReader:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        self._vcap.release()
+        self._vcap.close()
 
 
 def frames2video(frame_dir: str,
@@ -298,20 +321,23 @@ def frames2video(frame_dir: str,
         end = len([name for name in scandir(frame_dir, ext)])
     first_file = osp.join(frame_dir, filename_tmpl.format(start))
     check_file_exist(first_file, 'The start frame not found: ' + first_file)
-    img = cv2.imread(first_file)
+    img = read_image(first_file)
     height, width = img.shape[:2]
-    resolution = (width, height)
-    vwriter = cv2.VideoWriter(video_file, VideoWriter_fourcc(*fourcc), fps,
-                              resolution)
+    # The fourcc argument picks a container-level codec tag; the writer names
+    # its codec instead, and `XVID`, `mp4v`, `avc1` and the rest all mean "the
+    # best H.264 or MPEG-4 encoder PyAV has here". Kept in the signature
+    # because callers pass it.
+    vwriter = FrameWriter(video_file, width, height, fps)
 
     def write_frame(file_idx):
         filename = osp.join(frame_dir, filename_tmpl.format(file_idx))
-        img = cv2.imread(filename)
-        vwriter.write(img)
+        # `read_image` and the writer are both RGB, so no reversal happens on
+        # this path at all.
+        vwriter.write(read_image(filename))
 
     if show_progress:
         track_progress(write_frame, range(start, end))
     else:
         for i in range(start, end):
             write_frame(i)
-    vwriter.release()
+    vwriter.close()
